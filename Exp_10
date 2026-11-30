@@ -1,0 +1,106 @@
+#include <iostream>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <queue>
+#include <atomic>
+#include <chrono>
+
+using namespace std;
+
+queue<int> buffer;
+mutex mtx;
+condition_variable cv;
+
+atomic<int> producedCount(0);
+atomic<int> consumedCount(0);
+bool finished = false; // Guarded by mtx to prevent lost wakeups
+
+// Producer function
+void producer(int maxItems, int delayMs) {
+    for (int i = 1; i <= maxItems; i++) {
+        this_thread::sleep_for(chrono::milliseconds(delayMs));
+
+        {
+            lock_guard<mutex> lock(mtx);
+            buffer.push(i);
+            producedCount++;
+            cout << "Produced: " << i << endl;
+        }
+
+        cv.notify_one();
+    }
+
+    // Lock mutex when updating 'finished' so cv.wait never misses the signal
+    {
+        lock_guard<mutex> lock(mtx);
+        finished = true;
+    }
+    cv.notify_all();
+}
+
+// Consumer function
+void consumer(int consumerId) {
+    while (true) {
+        unique_lock<mutex> lock(mtx);
+
+        cv.wait(lock, [] {
+            return !buffer.empty() || finished;
+        });
+
+        if (buffer.empty() && finished) {
+            break;
+        }
+
+        int item = buffer.front();
+        buffer.pop();
+        consumedCount++;
+
+        cout << "Consumer " << consumerId << " Consumed: " << item << endl;
+    }
+}
+
+// Helper to reset shared state and run a test case
+void runTestCase(const string& testName, int maxItems, int delayMs, int numConsumers) {
+    cout << "========================================\n";
+    cout << testName << "\n";
+    cout << "========================================\n";
+
+    // Reset shared state before starting
+    {
+        lock_guard<mutex> lock(mtx);
+        while (!buffer.empty()) buffer.pop();
+        finished = false;
+    }
+    producedCount = 0;
+    consumedCount = 0;
+
+    thread producerThread(producer, maxItems, delayMs);
+
+    vector<thread> consumerThreads;
+    for (int i = 1; i <= numConsumers; i++) {
+        consumerThreads.emplace_back(consumer, i);
+    }
+
+    producerThread.join();
+    for (auto& t : consumerThreads) {
+        t.join();
+    }
+
+    cout << "\nTotal Items Produced: " << producedCount << endl;
+    cout << "Total Items Consumed: " << consumedCount << endl;
+    cout << testName << " Completed\n\n";
+}
+
+int main() {
+    // Test Case 1: Original example (10 items, 100ms delay, 1 consumer)
+    runTestCase("Test Case 1: Standard Single Producer-Consumer", 10, 100, 1);
+
+    // Test Case 2: Fast burst production (5 items, 10ms delay, 1 consumer)
+    runTestCase("Test Case 2: Fast Burst Production", 5, 10, 1);
+
+    // Test Case 3: Multiple consumers sharing workload (8 items, 50ms delay, 2 consumers)
+    runTestCase("Test Case 3: Single Producer, Two Consumers", 8, 50, 2);
+
+    return 0;
+}
